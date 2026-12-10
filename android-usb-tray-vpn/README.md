@@ -4,6 +4,8 @@ This Android companion lets [Android USB Tray](https://github.com/ghostroller/an
 
 The first connection requires Android VPN consent. The companion uses IPv4 unless the Tray explicitly prepares a dual-stack session with a compatible relay and usable IPv6 egress.
 
+Download the signed APK from [Releases](https://github.com/ghostroller/gnirehtet-dualstack/releases) for a permanent release build.
+
 ## Build on Windows
 
 Install JDK 17, Android SDK Platform 35 and Build Tools 35.0.0. Run from the repository root with `ANDROID_HOME` and `JAVA_HOME` set, or supply `-SdkRoot` and `-JavaHome`.
@@ -16,7 +18,7 @@ Add `-Test` to run the host packet framing tests before packaging.
 
 The build writes `android-usb-tray-vpn/out/android-usb-tray-vpn.apk`. Put it beside the Tray's configuration file or set the Tray's `apk_path` to its location. The build uses `out/debug.keystore` by default and reuses that file on subsequent builds on the same machine.
 
-The [Build Android USB Tray VPN APK](../.github/workflows/android-usb-tray-vpn.yml) workflow uploads `android-usb-tray-vpn-debug` under the run's **Artifacts**. Each run generates its own temporary debug signing key. To update an already installed test APK, build with the original key. Switching signing identities under the same package ID requires uninstalling the installed copy and then reinstalling and granting VPN consent again.
+The [APK workflow](../.github/workflows/android-usb-tray-vpn.yml) uploads a debug-signed `android-usb-tray-vpn-debug` artifact for testing. Each run generates a temporary test key. Upgrades require the installed APK's signing key. To switch signing identities, uninstall the installed copy, install the replacement and grant VPN consent again.
 
 ## Sign with an existing key
 
@@ -36,4 +38,4 @@ Use the same signing key for distributed upgrades and increment `versionCode` fo
 - The client reports the tunnel up after creating the TUN interface and receiving the relay's four-byte client ID. The initial handshake times out after 20 seconds. Confirm actual internet access separately.
 - After a successful handshake, losing the tunnel either closes the VPN or leaves it running for reconnection, depending on the current session policy.
 
-The packet framing code in `src/com/genymobile/gnirehtet/` comes from [gnirehtet v2.5.1](https://github.com/Genymobile/gnirehtet/tree/v2.5.1/app/src/main/java/com/genymobile/gnirehtet) and is licensed under [Apache License 2.0](LICENSE-gnirehtet).
+The packet framing code in `src/com/genymobile/gnirehtet/` comes from [gnirehtet v2.5.1](https://github.com/Genymobile/gnirehtet/tree/v2.5.1/app/src/main/java/com/genymobile/gnirehtet) and is licensed under [Apache License 2.0](LICENSE-gnirehtet). Each APK contains a copy at `assets/licenses/gnirehtet.txt`.

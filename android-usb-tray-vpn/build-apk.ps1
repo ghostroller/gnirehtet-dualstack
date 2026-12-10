@@ -77,6 +77,9 @@ try {
     $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.java' -File -Recurse | ForEach-Object FullName)
     $compileJar = Join-Path $stage 'android.jar'
     Copy-Item -LiteralPath $androidJar -Destination $compileJar
+    $assets = Join-Path $stage 'assets'
+    $licenses = New-Item -ItemType Directory -Path (Join-Path $assets 'licenses')
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE-gnirehtet') -Destination (Join-Path $licenses.FullName 'gnirehtet.txt')
 
     Invoke-BuildTool $javac (@('--release', '8', '-encoding', 'UTF-8', '-cp', $compileJar, '-d', $classes) + $sources)
     if ($Test) {
@@ -87,7 +90,7 @@ try {
     }
     Invoke-BuildTool $jar @('--create', '--file', $archive, '-C', $classes, '.')
     Invoke-BuildTool $java @('-cp', (Join-Path $tools 'lib/d8.jar'), 'com.android.tools.r8.D8', '--lib', $androidJar, '--min-api', '21', '--output', $dex, $archive)
-    Invoke-BuildTool (Join-Path $tools 'aapt2.exe') @('link', '-I', $androidJar, '--manifest', (Join-Path $PSScriptRoot 'AndroidManifest.xml'), '-o', $unsigned)
+    Invoke-BuildTool (Join-Path $tools 'aapt2.exe') @('link', '-I', $androidJar, '--manifest', (Join-Path $PSScriptRoot 'AndroidManifest.xml'), '-A', $assets, '-o', $unsigned)
     Invoke-BuildTool $jar @('--update', '--file', $unsigned, '-C', $dex, 'classes.dex')
     Invoke-BuildTool (Join-Path $tools 'zipalign.exe') @('-f', '4', $unsigned, $aligned)
     $signer = @('-jar', (Join-Path $tools 'lib/apksigner.jar'))
