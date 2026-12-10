@@ -14,9 +14,9 @@
  * limitations under the License.
  */
 
-use mio::net::UdpSocket;
 use std::cmp;
 use std::io;
+use std::net::UdpSocket;
 
 pub const MAX_DATAGRAM_LENGTH: usize = 1 << 16;
 
@@ -28,19 +28,15 @@ pub trait DatagramReceiver {
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
-// Expose UdpSocket as DatagramSender
-impl DatagramSender for UdpSocket {
+impl DatagramSender for &UdpSocket {
     fn send(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // call the Self implementation
-        (self as &Self).send(buf)
+        UdpSocket::send(self, buf)
     }
 }
 
-// Expose UdpSocket as DatagramReceiver
-impl DatagramReceiver for UdpSocket {
+impl DatagramReceiver for &UdpSocket {
     fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // call the Self implementation
-        (self as &Self).recv(buf)
+        UdpSocket::recv(self, buf)
     }
 }
 

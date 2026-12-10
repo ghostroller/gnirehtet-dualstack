@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use super::ip_packet::{checksum_sum, finish_checksum};
 use super::ipv4_header::Ipv4HeaderData;
 use byteorder::{BigEndian, ByteOrder};
 use std::mem;
@@ -320,44 +321,11 @@ impl<'a> TcpHeaderMut<'a> {
         sum += destination & 0xFFFF;
         sum += u32::from(transport_length);
 
-        // reset checksum field, so that it can be added with other bytes
+        // Treat the checksum field as zero during computation.
         self.set_checksum(0);
-
-        // checksum computation is the most CPU-intensive task in gnirehtet
-        // prefer optimization over readability/safety
-
-        let mut hsum = 0; // high-order bytes sum
-
-        unsafe {
-            let mut p = self.raw.as_ptr();
-            let end = p.offset(header_length as isize);
-            while p < end {
-                hsum += u32::from(*p);
-                sum += u32::from(*p.offset(1));
-                p = p.offset(2);
-            }
-
-            let mut p = payload.as_ptr();
-            // -1 to ignore the last if payload_length is odd
-            let end = p.offset(payload_length as isize - 1);
-            while p < end {
-                hsum += u32::from(*p);
-                sum += u32::from(*p.offset(1));
-                p = p.offset(2);
-            }
-            if payload_length % 2 != 0 {
-                // if payload length is odd, the last byte is considered high-order
-                hsum += u32::from(*payload.get_unchecked((payload_length - 1) as usize));
-            }
-        }
-
-        // add high-order bytes sum to the global sum
-        sum += hsum << 8;
-
-        while (sum & !0xFFFF) != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
-        }
-        self.set_checksum(!sum as u16);
+        sum += checksum_sum(&self.raw[..usize::from(header_length)]);
+        sum += checksum_sum(payload);
+        self.set_checksum(finish_checksum(sum));
     }
 }
 

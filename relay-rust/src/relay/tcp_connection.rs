@@ -15,23 +15,23 @@
  */
 
 use log::*;
-use mio::net::TcpStream;
-use mio::{Event, PollOpt, Ready, Token};
 use rand::random;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::cell::RefCell;
 use std::cmp;
 use std::io;
+use std::net::TcpStream;
 use std::num::Wrapping;
 use std::rc::{Rc, Weak};
 
 use super::binary;
 use super::client::{Client, ClientChannel};
 use super::connection::{Connection, ConnectionId};
-use super::ipv4_header::Ipv4Header;
-use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
+use super::ip_packet::{IpHeader, IpPacket};
+use super::ipv4_packet::MAX_PACKET_LENGTH;
 use super::packet_source::PacketSource;
 use super::packetizer::Packetizer;
-use super::selector::Selector;
+use super::selector::{Event, Ready, Registered, Selector, Token};
 use super::stream_buffer::StreamBuffer;
 use super::tcp_header::{self, TcpHeader, TcpHeaderMut};
 use super::transport_header::{TransportHeader, TransportHeaderMut};
@@ -39,20 +39,19 @@ use super::transport_header::{TransportHeader, TransportHeaderMut};
 const TAG: &str = "TcpConnection";
 
 // same value as GnirehtetService.MTU in the client
-const MTU: u16 = 0x4000;
+const MTU: usize = 0x4000;
 // 20 bytes for IP headers, 20 bytes for TCP headers
-const MAX_PAYLOAD_LENGTH: u16 = MTU - 20 - 20 as u16;
 
 pub struct TcpConnection {
     self_weak: Weak<RefCell<TcpConnection>>,
     id: ConnectionId,
     client: Weak<RefCell<Client>>,
-    stream: TcpStream,
+    stream: Registered<TcpStream>,
     interests: Ready,
     token: Token,
     client_to_network: StreamBuffer,
     network_to_client: Packetizer,
-    packet_for_client_length: Option<u16>,
+    pending_packet: Option<Box<[u8]>>,
     closed: bool,
     tcb: Tcb,
 }
@@ -136,7 +135,7 @@ impl TcpConnection {
         selector: &mut Selector,
         id: ConnectionId,
         client: Weak<RefCell<Client>>,
-        ipv4_header: Ipv4Header,
+        ip_header: IpHeader<'_>,
         transport_header: TransportHeader,
     ) -> io::Result<Rc<RefCell<Self>>> {
         cx_info!(target: TAG, id, "Open");
@@ -159,7 +158,7 @@ impl TcpConnection {
             .bind(&shrinked_tcp_header_raw)
             .into();
 
-        let packetizer = Packetizer::new(&ipv4_header, &shrinked_transport_header);
+        let packetizer = Packetizer::new(&ip_header, &shrinked_transport_header);
 
         // interests will be set on the first packet received
         // set the initial value now so that they won't need to be updated
@@ -168,12 +167,12 @@ impl TcpConnection {
             self_weak: Weak::new(),
             id,
             client,
-            stream,
+            stream: Registered::new(stream),
             interests,
             token: Token(0), // default value, will be set afterwards
             client_to_network: StreamBuffer::new(4 * MAX_PACKET_LENGTH),
             network_to_client: packetizer,
-            packet_for_client_length: None,
+            pending_packet: None,
             closed: false,
             tcb: Tcb::new(),
         }));
@@ -188,15 +187,34 @@ impl TcpConnection {
             // must annotate selector type: https://stackoverflow.com/a/44004103/1987178
             let handler =
                 move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.stream, handler, interests, PollOpt::level())?;
+            let token = selector.register(&mut self_ref.stream, handler, interests)?;
             self_ref.token = token;
         }
         Ok(rc)
     }
 
     fn create_stream(id: &ConnectionId) -> io::Result<TcpStream> {
-        TcpStream::connect(&id.rewritten_destination().into())
+        let address = id.rewritten_destination();
+        let socket = Socket::new(
+            Domain::for_address(address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        socket.set_nonblocking(true)?;
+        if let Err(err) = socket.connect(&address.into()) {
+            if !Self::connect_in_progress(&err) {
+                return Err(err);
+            }
+        }
+        Ok(socket.into())
+    }
+
+    fn connect_in_progress(err: &io::Error) -> bool {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::EINPROGRESS) {
+            return true;
+        }
+        err.kind() == io::ErrorKind::WouldBlock
     }
 
     fn remove_from_router(&self) {
@@ -220,20 +238,15 @@ impl TcpConnection {
     fn process(&mut self, selector: &mut Selector, event: Event) -> io::Result<()> {
         if !self.closed {
             let ready = event.readiness();
-            if ready.is_readable() || ready.is_writable() {
-                if ready.is_writable() {
-                    if self.tcb.state == TcpState::SynSent {
-                        // writable is first triggered when the stream is connected
-                        self.process_connect(selector);
-                    } else {
-                        self.process_send(selector)?;
-                    }
+            if self.tcb.state == TcpState::SynSent {
+                // Connection completion may carry a socket error, even when writable.
+                self.process_connect(selector);
+            } else if ready.is_readable() || ready.is_writable() {
+                if ready.is_writable() && self.interests.is_writable() {
+                    self.process_send(selector)?;
                 }
-                if !self.closed && ready.is_readable() {
+                if !self.closed && ready.is_readable() && self.interests.is_readable() {
                     self.process_receive(selector)?;
-                }
-                if !self.closed {
-                    self.update_interests(selector);
                 }
             } else {
                 cx_debug!(target: TAG, self.id, "received ready = {:?}", ready);
@@ -243,6 +256,8 @@ impl TcpConnection {
             if self.closed {
                 // on_ready is not called from the router, so the connection must remove itself
                 self.remove_from_router();
+            } else {
+                self.update_interests(selector);
             }
         }
         Ok(())
@@ -250,7 +265,7 @@ impl TcpConnection {
 
     // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
     fn process_send(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.client_to_network.write_to(&mut self.stream) {
+        match self.client_to_network.write_to(&mut &*self.stream) {
             Ok(w) => {
                 if w != 0 {
                     self.tcb.acknowledgement_number += Wrapping(w as u32);
@@ -299,7 +314,7 @@ impl TcpConnection {
     // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
     fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
         assert!(
-            self.packet_for_client_length.is_none(),
+            self.pending_packet.is_none(),
             "A pending packet was not sent"
         );
         let remaining_client_window = self.tcb.remaining_client_window();
@@ -307,8 +322,10 @@ impl TcpConnection {
             remaining_client_window > 0,
             "process_received() must not be called when window == 0"
         );
-        let max_payload_length =
-            Some(cmp::min(remaining_client_window, MAX_PAYLOAD_LENGTH) as usize);
+        let max_payload_length = cmp::min(
+            usize::from(remaining_client_window),
+            MTU - self.network_to_client.payload_index(),
+        );
         Self::update_headers(
             &mut self.network_to_client,
             &self.tcb,
@@ -316,12 +333,12 @@ impl TcpConnection {
         );
         match self
             .network_to_client
-            .packetize_read(&mut self.stream, max_payload_length)
+            .packetize_read(&mut &*self.stream, Some(max_payload_length))
         {
-            Ok(Some(ipv4_packet)) => {
-                match Self::send_to_client(&self.client, selector, &ipv4_packet) {
+            Ok(Some(packet)) => {
+                match Self::send_to_client(&self.client, selector, packet.raw()) {
                     Ok(_) => {
-                        let len = ipv4_packet.payload().unwrap().len();
+                        let len = packet.payload().unwrap().len();
                         cx_debug!(
                             target: TAG,
                             self.id,
@@ -337,7 +354,8 @@ impl TcpConnection {
                         let mut client = client_rc.borrow_mut();
                         let self_rc = self.self_weak.upgrade().unwrap();
                         client.register_pending_packet_source(self_rc);
-                        self.packet_for_client_length = Some(ipv4_packet.length());
+                        // ACKs may reuse the packetizer while this data packet is queued.
+                        self.pending_packet = Some(packet.raw().into());
                     }
                 };
             }
@@ -365,6 +383,16 @@ impl TcpConnection {
 
     fn process_connect(&mut self, selector: &mut Selector) {
         assert_eq!(self.tcb.state, TcpState::SynSent);
+        let error = match self.stream.take_error() {
+            Ok(error) => error,
+            Err(err) => Some(err),
+        };
+        if let Some(err) = error {
+            cx_debug!(target: TAG, self.id, "Cannot connect: {}", err);
+            self.send_empty_packet_to_client(selector, tcp_header::FLAG_RST | tcp_header::FLAG_ACK);
+            self.close(selector);
+            return;
+        }
         self.tcb.state = TcpState::SynReceived;
         cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
         self.send_empty_packet_to_client(selector, tcp_header::FLAG_SYN | tcp_header::FLAG_ACK);
@@ -374,11 +402,11 @@ impl TcpConnection {
     fn send_to_client(
         client: &Weak<RefCell<Client>>,
         selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
+        packet: &[u8],
     ) -> io::Result<()> {
         let client_rc = client.upgrade().expect("Expected client not found");
         let mut client = client_rc.borrow_mut();
-        client.send_to_client(selector, &ipv4_packet)
+        client.send_to_client(selector, packet)
     }
 
     /// Borrow self.client and send empty packet to it
@@ -400,13 +428,13 @@ impl TcpConnection {
         client_channel: &mut ClientChannel,
         flags: u16,
     ) {
-        let ipv4_packet = Self::create_empty_response_packet(
+        let packet = Self::create_empty_response_packet(
             &self.id,
             &mut self.network_to_client,
             &self.tcb,
             flags,
         );
-        if let Err(err) = client_channel.send_to_client(selector, &ipv4_packet) {
+        if let Err(err) = client_channel.send_to_client(selector, packet.raw()) {
             // losing such an empty packet will not break the TCP connection
             cx_warn!(
                 target: TAG,
@@ -448,8 +476,8 @@ impl TcpConnection {
     }
 
     #[inline]
-    fn tcp_header_of_packet<'a>(ipv4_packet: &'a Ipv4Packet) -> TcpHeader<'a> {
-        if let Some(TransportHeader::Tcp(tcp_header)) = ipv4_packet.transport_header() {
+    fn tcp_header_of_packet<'a>(packet: &'a IpPacket<'_>) -> TcpHeader<'a> {
+        if let Some(TransportHeader::Tcp(tcp_header)) = packet.transport_header() {
             tcp_header
         } else {
             panic!("Not a TCP packet");
@@ -467,16 +495,16 @@ impl TcpConnection {
         &mut self,
         selector: &mut Selector,
         client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
-        let tcp_header = Self::tcp_header_of_packet(ipv4_packet);
+        let tcp_header = Self::tcp_header_of_packet(packet);
         if self.tcb.state == TcpState::Init {
-            self.handle_first_packet(selector, client_channel, ipv4_packet);
+            self.handle_first_packet(selector, client_channel, packet);
             return;
         }
 
         if tcp_header.is_syn() {
-            self.handle_duplicate_syn(selector, client_channel, ipv4_packet);
+            self.handle_duplicate_syn(selector, client_channel, packet);
             return;
         }
 
@@ -521,7 +549,7 @@ impl TcpConnection {
                 tcp_header.acknowledgement_number()
             );
 
-            self.handle_ack(selector, client_channel, ipv4_packet);
+            self.handle_ack(selector, client_channel, packet);
         }
 
         if tcp_header.is_fin() {
@@ -540,10 +568,10 @@ impl TcpConnection {
         &mut self,
         selector: &mut Selector,
         client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
         cx_debug!(target: TAG, self.id, "handle_first_packet()");
-        let tcp_header = Self::tcp_header_of_packet(ipv4_packet);
+        let tcp_header = Self::tcp_header_of_packet(packet);
         if tcp_header.is_syn() {
             let their_sequence_number = tcp_header.sequence_number();
             self.tcb.acknowledgement_number = Wrapping(their_sequence_number) + Wrapping(1);
@@ -580,9 +608,9 @@ impl TcpConnection {
         &mut self,
         selector: &mut Selector,
         client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
-        let tcp_header = Self::tcp_header_of_packet(ipv4_packet);
+        let tcp_header = Self::tcp_header_of_packet(packet);
         let their_sequence_number = tcp_header.sequence_number();
         if self.tcb.state == TcpState::SynSent {
             // the connection is not established yet, we can accept this packet as if it were the
@@ -668,13 +696,12 @@ impl TcpConnection {
         &mut self,
         _selector: &mut Selector,
         _client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
         cx_debug!(target: TAG, self.id, "handle_ack()");
         if self.tcb.state == TcpState::SynReceived {
             self.tcb.state = TcpState::Established;
             cx_debug!(target: TAG, self.id, "State = {:?}", self.tcb.state);
-            return;
         }
 
         if log_enabled!(target: TAG, Level::Trace) {
@@ -682,11 +709,11 @@ impl TcpConnection {
                 target: TAG,
                 self.id,
                 "{}",
-                binary::build_packet_string(ipv4_packet.raw())
+                binary::build_packet_string(packet.raw())
             );
         }
 
-        let payload = ipv4_packet.payload().expect("No payload");
+        let payload = packet.payload().expect("No payload");
         if payload.is_empty() {
             // no data to transmit
             return;
@@ -706,7 +733,7 @@ impl TcpConnection {
         packetizer: &'a mut Packetizer,
         tcb: &Tcb,
         flags: u16,
-    ) -> Ipv4Packet<'a> {
+    ) -> IpPacket<'a> {
         Self::update_headers(packetizer, tcb, flags);
         cx_debug!(
             target: TAG,
@@ -718,16 +745,16 @@ impl TcpConnection {
         if (flags & tcp_header::FLAG_ACK) != 0 {
             cx_debug!(target: TAG, id, "Acking {}", tcb.numbers());
         }
-        let ipv4_packet = packetizer.packetize_empty_payload();
+        let packet = packetizer.packetize_empty_payload();
         if log_enabled!(target: TAG, Level::Trace) {
             cx_trace!(
                 target: TAG,
                 id,
                 "{}",
-                binary::build_packet_string(ipv4_packet.raw())
+                binary::build_packet_string(packet.raw())
             );
         }
-        ipv4_packet
+        packet
     }
 
     fn update_interests(&mut self, selector: &mut Selector) {
@@ -748,9 +775,9 @@ impl TcpConnection {
         if self.interests != ready {
             // interests must be changed
             self.interests = ready;
-            selector
-                .reregister(&self.stream, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
+            if let Err(err) = selector.reregister(&self.stream, self.token, ready) {
+                selector.fail(err);
+            }
         }
     }
 
@@ -758,7 +785,7 @@ impl TcpConnection {
         if !self.tcb.state.is_connected() || self.tcb.state.is_closed() {
             return false;
         }
-        if self.packet_for_client_length.is_some() {
+        if self.pending_packet.is_some() {
             // a packet is already pending
             return false;
         }
@@ -779,9 +806,9 @@ impl Connection for TcpConnection {
         &mut self,
         selector: &mut Selector,
         client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
-        self.handle_packet(selector, client_channel, ipv4_packet);
+        self.handle_packet(selector, client_channel, packet);
         if !self.closed {
             self.update_interests(selector);
         }
@@ -790,9 +817,7 @@ impl Connection for TcpConnection {
     fn close(&mut self, selector: &mut Selector) {
         cx_info!(target: TAG, self.id, "Close");
         self.closed = true;
-        if let Err(err) = selector.deregister(&self.stream, self.token) {
-            // do not panic, this can happen in mio
-            // see <https://github.com/Genymobile/gnirehtet/issues/136>
+        if let Err(err) = selector.deregister(&mut self.stream, self.token) {
             cx_warn!(
                 target: TAG,
                 self.id,
@@ -814,18 +839,16 @@ impl Connection for TcpConnection {
 }
 
 impl PacketSource for TcpConnection {
-    fn get(&mut self) -> Option<Ipv4Packet> {
-        if let Some(len) = self.packet_for_client_length {
-            Some(self.network_to_client.inflate(len))
-        } else {
-            None
+    fn get(&self) -> Option<&[u8]> {
+        if self.closed {
+            return None;
         }
+        self.pending_packet.as_deref()
     }
 
     fn next(&mut self, selector: &mut Selector) {
-        let len = self
-            .packet_for_client_length
-            .expect("next() called on empty packet source");
+        let packet = self.pending_packet.take().expect("no deferred packet");
+        let len = packet.len();
         cx_debug!(
             target: TAG,
             self.id,
@@ -833,8 +856,8 @@ impl PacketSource for TcpConnection {
             len,
             self.tcb.numbers()
         );
-        self.tcb.sequence_number += Wrapping(u32::from(len));
-        self.packet_for_client_length = None;
+        let payload_length = len - self.network_to_client.payload_index();
+        self.tcb.sequence_number += Wrapping(payload_length as u32);
         self.update_interests(selector);
     }
 }

@@ -28,6 +28,7 @@ mod logger;
 use crate::adb_monitor::AdbMonitor;
 use crate::cli_args::CommandLineArguments;
 use crate::execution_error::{Cmd, CommandExecutionError, ProcessIoError, ProcessStatusError};
+use relaylib::{start_relay, RelayConfig, RelayHandle};
 use std::env;
 use std::process::{self, exit};
 use std::thread;
@@ -363,23 +364,13 @@ fn cmd_run(
     routes: Option<&str>,
     port: u16,
 ) -> Result<(), CommandExecutionError> {
-    // start in parallel so that the relay server is ready when the client connects
-    async_start(serial, dns_servers, routes, port);
-
-    let ctrlc_serial = serial.map(String::from);
-    ctrlc::set_handler(move || {
-        info!(target: TAG, "Interrupted");
-
-        let serial = ctrlc_serial.as_ref().map(String::as_ref);
-        if let Err(err) = cmd_stop(serial) {
-            error!(target: TAG, "Cannot stop client: {}", err);
-        }
-
-        exit(0);
-    })
-    .expect("Error setting Ctrl-C handler");
-
-    cmd_relay(port)
+    let relay = start_cli_relay(port)?;
+    async_start(serial, dns_servers, routes, relay.local_addr().port());
+    let result = relay.wait();
+    if let Err(err) = cmd_stop(serial) {
+        error!(target: TAG, "Cannot stop client: {}", err);
+    }
+    Ok(result?)
 }
 
 fn cmd_autorun(
@@ -387,6 +378,8 @@ fn cmd_autorun(
     routes: Option<&str>,
     port: u16,
 ) -> Result<(), CommandExecutionError> {
+    let relay = start_cli_relay(port)?;
+    let port = relay.local_addr().port();
     {
         let autostart_dns_servers = dns_servers.map(String::from);
         let autostart_routes = routes.map(String::from);
@@ -399,7 +392,7 @@ fn cmd_autorun(
         });
     }
 
-    cmd_relay(port)
+    Ok(relay.wait()?)
 }
 
 fn cmd_start(
@@ -480,9 +473,20 @@ fn cmd_tunnel(serial: Option<&str>, port: u16) -> Result<(), CommandExecutionErr
 }
 
 fn cmd_relay(port: u16) -> Result<(), CommandExecutionError> {
+    Ok(start_cli_relay(port)?.wait()?)
+}
+
+fn start_cli_relay(port: u16) -> Result<RelayHandle, CommandExecutionError> {
     info!(target: TAG, "Starting relay server on port {}...", port);
-    relaylib::relay(port)?;
-    Ok(())
+    let relay = start_relay(RelayConfig::new(port))?;
+    let stop = relay.stop_handle();
+    ctrlc::set_handler(move || {
+        if let Err(err) = stop.request_stop() {
+            error!(target: TAG, "Cannot stop relay: {}", err);
+        }
+    })
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+    Ok(relay)
 }
 
 fn async_start(serial: Option<&str>, dns_servers: Option<&str>, routes: Option<&str>, port: u16) {
@@ -647,16 +651,8 @@ fn main() {
                 }
             }
             None => {
-                if command_name == "rt" {
-                    error!(
-                        target: TAG,
-                        "The 'rt' command has been renamed to 'run'. Try 'gnirehtet run' instead."
-                    );
-                    print_command_usage(&RunCommand);
-                } else {
-                    error!(target: TAG, "Unknown command: {}", command_name);
-                    print_usage();
-                }
+                error!(target: TAG, "Unknown command: {}", command_name);
+                print_usage();
                 exit(1);
             }
         }

@@ -15,31 +15,30 @@
  */
 
 use log::*;
-use mio::net::TcpStream;
-use mio::{Event, PollOpt, Ready, Token};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::mem;
-use std::net::Shutdown;
+use std::net::{Shutdown, TcpStream};
 use std::rc::Rc;
 
 use super::binary;
 use super::close_listener::CloseListener;
-use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
-use super::ipv4_packet_buffer::Ipv4PacketBuffer;
+use super::ip_packet::MAX_IPV6_PACKET_LENGTH;
+use super::ip_packet_buffer::IpPacketBuffer;
 use super::packet_source::PacketSource;
 use super::router::Router;
-use super::selector::Selector;
+use super::selector::{Event, Ready, Registered, Selector, Token};
 use super::stream_buffer::StreamBuffer;
+use crate::IpMode;
 
 const TAG: &str = "Client";
 
 pub struct Client {
     id: u32,
-    stream: TcpStream,
+    stream: Registered<TcpStream>,
     interests: Ready,
     token: Token,
-    client_to_network: Ipv4PacketBuffer,
+    client_to_network: IpPacketBuffer,
     network_to_client: StreamBuffer,
     router: Router,
     close_listener: Box<dyn CloseListener<Client>>,
@@ -47,12 +46,13 @@ pub struct Client {
     pending_packet_sources: Vec<Rc<RefCell<dyn PacketSource>>>,
     // number of remaining bytes of "id" to send to the client before relaying any data
     pending_id_bytes: usize,
+    ip_mode: IpMode,
 }
 
 /// Channel for connections to send back data immediately to the client
 pub struct ClientChannel<'a> {
     network_to_client: &'a mut StreamBuffer,
-    stream: &'a TcpStream,
+    stream: &'a Registered<TcpStream>,
     token: Token,
     interests: &'a mut Ready,
 }
@@ -60,7 +60,7 @@ pub struct ClientChannel<'a> {
 impl<'a> ClientChannel<'a> {
     fn new(
         network_to_client: &'a mut StreamBuffer,
-        stream: &'a TcpStream,
+        stream: &'a Registered<TcpStream>,
         token: Token,
         interests: &'a mut Ready,
     ) -> Self {
@@ -74,13 +74,9 @@ impl<'a> ClientChannel<'a> {
 
     // Functionally equivalent to Client::send_to_client(), except that it does not require to
     // mutably borrow the whole client.
-    pub fn send_to_client(
-        &mut self,
-        selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
-    ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
+    pub fn send_to_client(&mut self, selector: &mut Selector, packet: &[u8]) -> io::Result<()> {
+        if packet.len() <= self.network_to_client.remaining() {
+            self.network_to_client.read_from(packet);
             self.update_interests(selector);
             Ok(())
         } else {
@@ -101,9 +97,9 @@ impl<'a> ClientChannel<'a> {
         if *self.interests != ready {
             // interests must be changed
             *self.interests = ready;
-            selector
-                .reregister(self.stream, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
+            if let Err(err) = selector.reregister(self.stream, self.token, ready) {
+                selector.fail(err);
+            }
         }
     }
 }
@@ -114,21 +110,23 @@ impl Client {
         selector: &mut Selector,
         stream: TcpStream,
         close_listener: Box<dyn CloseListener<Client>>,
+        ip_mode: IpMode,
     ) -> io::Result<Rc<RefCell<Self>>> {
         // on start, we are interested only in writing (we must first send the client id)
         let interests = Ready::writable();
         let rc = Rc::new(RefCell::new(Self {
             id,
-            stream,
+            stream: Registered::new(stream),
             interests,
             token: Token(0), // default value, will be set afterwards
-            client_to_network: Ipv4PacketBuffer::new(),
-            network_to_client: StreamBuffer::new(16 * MAX_PACKET_LENGTH),
+            client_to_network: IpPacketBuffer::new(),
+            network_to_client: StreamBuffer::new(16 * MAX_IPV6_PACKET_LENGTH),
             router: Router::new(),
             closed: false,
             close_listener,
             pending_packet_sources: Vec::new(),
             pending_id_bytes: 4,
+            ip_mode,
         }));
 
         {
@@ -140,8 +138,7 @@ impl Client {
             // must anotate selector type: https://stackoverflow.com/a/44004103/1987178
             let handler =
                 move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.stream, handler, interests, PollOpt::level())?;
+            let token = selector.register(&mut self_ref.stream, handler, interests)?;
             self_ref.token = token;
         }
         Ok(rc)
@@ -155,7 +152,7 @@ impl Client {
         &mut self.router
     }
 
-    pub fn channel(&mut self) -> ClientChannel {
+    pub fn channel(&mut self) -> ClientChannel<'_> {
         ClientChannel::new(
             &mut self.network_to_client,
             &self.stream,
@@ -166,7 +163,9 @@ impl Client {
 
     fn close(&mut self, selector: &mut Selector) {
         self.closed = true;
-        selector.deregister(&self.stream, self.token).unwrap();
+        if let Err(err) = selector.deregister(&mut self.stream, self.token) {
+            warn!(target: TAG, "Cannot deregister client socket: {}", err);
+        }
         // shutdown only (there is no close), the socket will be closed on drop
         if self.stream.shutdown(Shutdown::Both).is_err() {
             warn!(target: TAG, "Cannot shutdown client socket");
@@ -190,13 +189,13 @@ impl Client {
     fn process(&mut self, selector: &mut Selector, event: Event) -> io::Result<()> {
         if !self.closed {
             let ready = event.readiness();
-            if ready.is_writable() {
+            if ready.is_writable() && self.interests.is_writable() {
                 self.process_send(selector)?;
             }
-            if !self.closed && ready.is_readable() {
+            if !self.closed && ready.is_readable() && self.interests.is_readable() {
                 self.process_receive(selector)?;
             }
-            if !self.closed {
+            if !self.closed && !self.must_send_id() {
                 self.update_interests(selector);
             }
         }
@@ -224,6 +223,7 @@ impl Client {
         } else {
             match self.write() {
                 Ok(_) => self.process_pending(selector),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Err(err),
                 Err(err) => {
                     error!(target: TAG, "Cannot write: [{:?}] {}", err.kind(), err);
                     self.close(selector);
@@ -235,8 +235,14 @@ impl Client {
 
     // return Err(err) with err.kind() == io::ErrorKind::WouldBlock on spurious event
     fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
-        match self.read() {
-            Ok(true) => self.push_to_network(selector),
+        let received = self.read().and_then(|read| {
+            if read {
+                self.push_to_network(selector)?;
+            }
+            Ok(read)
+        });
+        match received {
+            Ok(true) => (),
             Ok(false) => {
                 debug!(target: TAG, "EOF reached");
                 self.close(selector);
@@ -253,13 +259,9 @@ impl Client {
         Ok(())
     }
 
-    pub fn send_to_client(
-        &mut self,
-        selector: &mut Selector,
-        ipv4_packet: &Ipv4Packet,
-    ) -> io::Result<()> {
-        if ipv4_packet.length() as usize <= self.network_to_client.remaining() {
-            self.network_to_client.read_from(ipv4_packet.raw());
+    pub fn send_to_client(&mut self, selector: &mut Selector, packet: &[u8]) -> io::Result<()> {
+        if packet.len() <= self.network_to_client.remaining() {
+            self.network_to_client.read_from(packet);
             self.update_interests(selector);
             Ok(())
         } else {
@@ -278,7 +280,10 @@ impl Client {
     fn send_id(&mut self) -> io::Result<()> {
         assert!(self.must_send_id());
         let raw_id = binary::to_byte_array(self.id);
-        let w = self.stream.write(&raw_id[4 - self.pending_id_bytes..])?;
+        let w = (&*self.stream).write(&raw_id[4 - self.pending_id_bytes..])?;
+        if w == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
         self.pending_id_bytes -= w;
         Ok(())
     }
@@ -288,23 +293,17 @@ impl Client {
     }
 
     fn read(&mut self) -> io::Result<bool> {
-        self.client_to_network.read_from(&mut self.stream)
+        self.client_to_network.read_from(&mut &*self.stream)
     }
 
     fn write(&mut self) -> io::Result<()> {
-        self.network_to_client.write_to(&mut self.stream)?;
+        self.network_to_client.write_to(&mut &*self.stream)?;
         Ok(())
     }
 
-    fn push_to_network(&mut self, selector: &mut Selector) {
-        while self.push_one_packet_to_network(selector) {
-            self.client_to_network.next();
-        }
-    }
-
-    fn push_one_packet_to_network(&mut self, selector: &mut Selector) -> bool {
-        match self.client_to_network.as_ipv4_packet() {
-            Some(ref packet) => {
+    fn push_to_network(&mut self, selector: &mut Selector) -> io::Result<()> {
+        while let Some(length) = self.client_to_network.front_len()? {
+            if let Some(packet) = self.client_to_network.packet(length, self.ip_mode) {
                 let mut client_channel = ClientChannel::new(
                     &mut self.network_to_client,
                     &self.stream,
@@ -312,11 +311,11 @@ impl Client {
                     &mut self.interests,
                 );
                 self.router
-                    .send_to_network(selector, &mut client_channel, packet);
-                true
+                    .send_to_network(selector, &mut client_channel, &packet);
             }
-            None => false,
+            self.client_to_network.consume(length);
         }
+        Ok(())
     }
 
     fn process_pending(&mut self, selector: &mut Selector) {
@@ -326,10 +325,10 @@ impl Client {
             let consumed = {
                 let mut source = pending.borrow_mut();
                 let result = {
-                    let ipv4_packet = source
-                        .get()
-                        .expect("Unexpected pending source with no packet");
-                    self.send_to_client(selector, &ipv4_packet)
+                    let Some(packet) = source.get() else {
+                        continue;
+                    };
+                    self.send_to_client(selector, packet)
                 };
                 #[allow(clippy::match_wild_err_arm)]
                 match result {

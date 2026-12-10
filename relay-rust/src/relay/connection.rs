@@ -15,17 +15,15 @@
  */
 
 use std::fmt;
-use std::net::SocketAddrV4;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::client::ClientChannel;
-use super::ipv4_header::{Ipv4HeaderData, Protocol};
-use super::ipv4_packet::Ipv4Packet;
-use super::net;
+use super::ip_packet::{IpHeader, IpPacket};
+use super::ipv4_header::Protocol;
 use super::selector::Selector;
-use super::transport_header::TransportHeaderData;
+use super::transport_header::TransportHeader;
 
-const LOCALHOST_FORWARD: u32 = 0x0A_00_02_02; // 10.0.2.2
-const LOCALHOST: u32 = 0x7F_00_00_01; // 127.0.0.1
+const LOCALHOST_FORWARD: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
 pub trait Connection {
     fn id(&self) -> &ConnectionId;
@@ -33,7 +31,7 @@ pub trait Connection {
         &mut self,
         selector: &mut Selector,
         client_channel: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     );
     fn close(&mut self, selector: &mut Selector);
     fn is_expired(&self) -> bool;
@@ -43,34 +41,16 @@ pub trait Connection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionId {
     protocol: Protocol,
-    source_ip: u32,
-    source_port: u16,
-    destination_ip: u32,
-    destination_port: u16,
-    id_string: String,
+    source: SocketAddr,
+    destination: SocketAddr,
 }
 
 impl ConnectionId {
-    pub fn from_headers(
-        ipv4_header_data: &Ipv4HeaderData,
-        transport_header_data: &TransportHeaderData,
-    ) -> Self {
-        let source_ip = ipv4_header_data.source();
-        let source_port = transport_header_data.source_port();
-        let destination_ip = ipv4_header_data.destination();
-        let destination_port = transport_header_data.destination_port();
-        let id_string = format!(
-            "{} -> {}",
-            net::to_socket_addr(source_ip, source_port),
-            net::to_socket_addr(destination_ip, destination_port)
-        );
+    pub fn from_headers(ip: &IpHeader<'_>, transport: &TransportHeader<'_>) -> Self {
         Self {
-            protocol: ipv4_header_data.protocol(),
-            source_ip,
-            source_port,
-            destination_ip,
-            destination_port,
-            id_string,
+            protocol: ip.protocol(),
+            source: SocketAddr::new(ip.source(), transport.source_port()),
+            destination: SocketAddr::new(ip.destination(), transport.destination_port()),
         }
     }
 
@@ -78,19 +58,18 @@ impl ConnectionId {
         self.protocol
     }
 
-    pub fn rewritten_destination(&self) -> SocketAddrV4 {
-        let ip = if self.destination_ip == LOCALHOST_FORWARD {
-            LOCALHOST
+    pub fn rewritten_destination(&self) -> SocketAddr {
+        if self.destination.ip() == IpAddr::V4(LOCALHOST_FORWARD) {
+            SocketAddr::new(Ipv4Addr::LOCALHOST.into(), self.destination.port())
         } else {
-            self.destination_ip
-        };
-        net::to_socket_addr(ip, self.destination_port)
+            self.destination
+        }
     }
 }
 
 impl fmt::Display for ConnectionId {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.id_string)
+        write!(f, "{} -> {}", self.source, self.destination)
     }
 }
 

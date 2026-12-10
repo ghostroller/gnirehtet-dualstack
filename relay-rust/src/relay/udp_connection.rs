@@ -15,11 +15,9 @@
  */
 
 use log::*;
-use mio::net::UdpSocket;
-use mio::{Event, PollOpt, Ready, Token};
 use std::cell::RefCell;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
@@ -27,10 +25,10 @@ use super::binary;
 use super::client::{Client, ClientChannel};
 use super::connection::{Connection, ConnectionId};
 use super::datagram_buffer::DatagramBuffer;
-use super::ipv4_header::Ipv4Header;
-use super::ipv4_packet::{Ipv4Packet, MAX_PACKET_LENGTH};
+use super::ip_packet::{IpHeader, IpPacket};
+use super::ipv4_packet::MAX_PACKET_LENGTH;
 use super::packetizer::Packetizer;
-use super::selector::Selector;
+use super::selector::{Event, Ready, Registered, Selector, Token};
 use super::transport_header::TransportHeader;
 
 const TAG: &str = "UdpConnection";
@@ -40,7 +38,7 @@ pub const IDLE_TIMEOUT_SECONDS: u64 = 2 * 60;
 pub struct UdpConnection {
     id: ConnectionId,
     client: Weak<RefCell<Client>>,
-    socket: UdpSocket,
+    socket: Registered<UdpSocket>,
     interests: Ready,
     token: Token,
     client_to_network: DatagramBuffer,
@@ -55,17 +53,17 @@ impl UdpConnection {
         selector: &mut Selector,
         id: ConnectionId,
         client: Weak<RefCell<Client>>,
-        ipv4_header: Ipv4Header,
+        ip_header: IpHeader<'_>,
         transport_header: TransportHeader,
     ) -> io::Result<Rc<RefCell<Self>>> {
         cx_info!(target: TAG, id, "Open");
         let socket = Self::create_socket(&id)?;
-        let packetizer = Packetizer::new(&ipv4_header, &transport_header);
+        let packetizer = Packetizer::new(&ip_header, &transport_header);
         let interests = Ready::readable();
         let rc = Rc::new(RefCell::new(Self {
             id,
             client,
-            socket,
+            socket: Registered::new(socket),
             interests,
             token: Token(0), // default value, will be set afterwards
             client_to_network: DatagramBuffer::new(4 * MAX_PACKET_LENGTH),
@@ -81,17 +79,22 @@ impl UdpConnection {
             // must anotate selector type: https://stackoverflow.com/a/44004103/1987178
             let handler =
                 move |selector: &mut Selector, event| rc2.borrow_mut().on_ready(selector, event);
-            let token =
-                selector.register(&self_ref.socket, handler, interests, PollOpt::level())?;
+            let token = selector.register(&mut self_ref.socket, handler, interests)?;
             self_ref.token = token;
         }
         Ok(rc)
     }
 
     fn create_socket(id: &ConnectionId) -> io::Result<UdpSocket> {
-        let autobind_addr = SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0);
-        let udp_socket = UdpSocket::bind(&autobind_addr)?;
-        udp_socket.connect(id.rewritten_destination().into())?;
+        let address = id.rewritten_destination();
+        let local_ip = if address.is_ipv6() {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        let udp_socket = UdpSocket::bind((local_ip, 0))?;
+        udp_socket.set_nonblocking(true)?;
+        udp_socket.connect(address)?;
         Ok(udp_socket)
     }
 
@@ -119,10 +122,10 @@ impl UdpConnection {
             self.touch();
             let ready = event.readiness();
             if ready.is_readable() || ready.is_writable() {
-                if ready.is_writable() {
+                if ready.is_writable() && self.interests.is_writable() {
                     self.process_send(selector)?;
                 }
-                if !self.closed && ready.is_readable() {
+                if !self.closed && ready.is_readable() && self.interests.is_readable() {
                     self.process_receive(selector)?;
                 }
                 if !self.closed {
@@ -148,10 +151,6 @@ impl UdpConnection {
                 cx_debug!(target: TAG, self.id, "Spurious event, ignoring")
             }
             Err(err) => {
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    // rethrow
-                    return Err(err);
-                }
                 cx_error!(
                     target: TAG,
                     self.id,
@@ -169,6 +168,9 @@ impl UdpConnection {
     fn process_receive(&mut self, selector: &mut Selector) -> io::Result<()> {
         match self.read(selector) {
             Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                cx_debug!(target: TAG, self.id, "Dropping oversized datagram: {}", err);
+            }
             Err(err) => {
                 if err.kind() == io::ErrorKind::WouldBlock {
                     // rethrow
@@ -188,25 +190,25 @@ impl UdpConnection {
     }
 
     fn read(&mut self, selector: &mut Selector) -> io::Result<()> {
-        let ipv4_packet = self.network_to_client.packetize(&mut self.socket)?;
+        let packet = self.network_to_client.packetize(&mut &*self.socket)?;
         let client_rc = self.client.upgrade().expect("Expected client not found");
         match client_rc
             .borrow_mut()
-            .send_to_client(selector, &ipv4_packet)
+            .send_to_client(selector, packet.raw())
         {
             Ok(_) => {
                 cx_debug!(
                     target: TAG,
                     self.id,
                     "Packet ({} bytes) sent to client",
-                    ipv4_packet.length()
+                    packet.length()
                 );
                 if log_enabled!(target: TAG, Level::Trace) {
                     cx_trace!(
                         target: TAG,
                         self.id,
                         "{}",
-                        binary::build_packet_string(ipv4_packet.raw())
+                        binary::build_packet_string(packet.raw())
                     );
                 }
             }
@@ -216,7 +218,7 @@ impl UdpConnection {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        self.client_to_network.write_to(&mut self.socket)?;
+        self.client_to_network.write_to(&mut &*self.socket)?;
         Ok(())
     }
 
@@ -230,9 +232,9 @@ impl UdpConnection {
         if self.interests != ready {
             // interests must be changed
             self.interests = ready;
-            selector
-                .reregister(&self.socket, self.token, ready, PollOpt::level())
-                .expect("Cannot register on poll");
+            if let Err(err) = selector.reregister(&self.socket, self.token, ready) {
+                selector.fail(err);
+            }
         }
     }
 
@@ -250,11 +252,11 @@ impl Connection for UdpConnection {
         &mut self,
         selector: &mut Selector,
         _: &mut ClientChannel,
-        ipv4_packet: &Ipv4Packet,
+        packet: &IpPacket<'_>,
     ) {
         match self
             .client_to_network
-            .read_from(ipv4_packet.payload().expect("No payload"))
+            .read_from(packet.payload().expect("No payload"))
         {
             Ok(_) => {
                 self.update_interests(selector);
@@ -271,9 +273,7 @@ impl Connection for UdpConnection {
     fn close(&mut self, selector: &mut Selector) {
         cx_info!(target: TAG, self.id, "Close");
         self.closed = true;
-        if let Err(err) = selector.deregister(&self.socket, self.token) {
-            // do not panic, this can happen in mio
-            // see <https://github.com/Genymobile/gnirehtet/issues/136>
+        if let Err(err) = selector.deregister(&mut self.socket, self.token) {
             cx_warn!(
                 target: TAG,
                 self.id,

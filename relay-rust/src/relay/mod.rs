@@ -24,12 +24,10 @@ mod close_listener;
 mod connection;
 mod datagram;
 mod datagram_buffer;
-#[macro_use]
-mod interrupt;
+mod ip_packet;
+mod ip_packet_buffer;
 mod ipv4_header;
 mod ipv4_packet;
-mod ipv4_packet_buffer;
-mod net;
 mod packet_source;
 mod packetizer;
 #[allow(clippy::module_inception)] // relay.rs is in relay/

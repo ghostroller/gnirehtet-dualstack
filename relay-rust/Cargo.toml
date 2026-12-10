@@ -3,19 +3,26 @@ name = "gnirehtet"
 version = "2.5.1"
 authors = ["Romain Vimont <rom@rom1v.com>"]
 edition = "2018"
+description = "Gnirehtet reverse-tethering relay and command-line client"
+license = "Apache-2.0"
+repository = "https://github.com/ghostroller/gnirehtet-dualstack"
 
 [lib]
 name = "relaylib"
 path = "src/lib.rs"
 
 [dependencies]
-mio = "0.6"       # for async I/O
-slab = "0.4"      # helper for mio Tokens
+polling = "3.11"  # for interruptible socket polling
+socket2 = "0.6"   # for configuring sockets before connect or bind
+slab = "0.4"      # for socket event tokens
 log = "0.4"       # for logs
 chrono = "0.4"    # for formatting timestamp in logs
 byteorder = "1.3" # for reading/writing binary
 rand = "0.7"      # for random TCP sequence number
 ctrlc = { version = "3.0", features = ["termination"] }     # for handling Ctrl+C
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"      # for EINPROGRESS from nonblocking connect
 
 [profile.release]
 lto = true     # link-time optimization

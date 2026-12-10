@@ -1,431 +1,185 @@
-# Gnirehtet for developers
+# Gnirehtet development
 
+## Repository layout
 
-## Getting started
+The Rust package in [relay-rust/](relay-rust/) exposes the `relaylib`
+library and the `gnirehtet` binary. Build and test it through Cargo as
+shown in [README.md](README.md).
 
-### Requirements
+The optional [app/](app/) module preserves the upstream IPv4 Android client
+and its tunnel packet-framing tests for compatibility checks with the
+standalone CLI. It has a separate Gradle build. With JDK 8, Android SDK
+Platform 28, and SDK Build Tools 28.0.3 installed, run
+`./gradlew :app:assembleDebug :app:testDebugUnitTest` (on Windows,
+`.\gradlew.bat :app:assembleDebug :app:testDebugUnitTest`). The debug APK
+is under `app/build/outputs/apk/debug/`. The Android USB Tray project has
+its own APK and session setup.
 
-You need the [Android SDK] (_Android Studio_) and the JDK 8 (`openjdk-8-jdk`).
+## Use a Cargo Git dependency
 
-You also need the [Rust] environment to build the Rust version:
+Cargo locates the nested manifest when resolving the package from Git. In a
+consuming project, pin a published, reviewed commit of the fork with `rev`
+and use GitHub's SSH URL. Replace `<published-commit-sha>` after the changes
+are published.
 
-```bash
-wget https://sh.rustup.rs -O rustup-init
-sh rustup-init
+```toml
+[dependencies]
+relaylib = { package = "gnirehtet", git = "ssh://git@github.com/ghostroller/gnirehtet-dualstack.git", rev = "<published-commit-sha>" }
 ```
 
-[Android SDK]: https://developer.android.com/studio/index.html
-[Rust]: https://www.rust-lang.org/
-
-
-### Build
-
-#### Everything
-
-If `gradle` is installed on your computer:
-
-    gradle build
-
-Otherwise, you can call the [gradle wrapper]:
-
-    ./gradlew build
-
-This will build the Android application, the Java and Rust relay servers, both
-in debug and release versions.
-
-[gradle wrapper]: https://docs.gradle.org/current/userguide/gradle_wrapper.html
-
-
-#### Specific parts
-
-Several _gradle_ tasks are exposed in the root project. For instance:
-
- - `debugJava` and `releaseJava` build the Android application and the Java
-   relay server;
- - `debugRust` and `releaseRust` build the Android application and the Rust
-   relay server.
-
-Even if the Rust build tasks are exposed through `gradle` (which wraps calls to
-`cargo`), it is often more convenient to use `cargo` directly.
-
-For instance, to build a release version of the Rust relay server:
-
-    cd relay-rust
-    cargo build --release
-
-It will generate the binary in `target/release/gnirehtet`.
-
-
-#### Cross-compile the Rust relay server from Linux to Windows
-
-To build `gnirehtet.exe` from Linux, install the cross-compile toolchain (on
-Debian):
-
-    sudo apt install gcc-mingw-w64-x86-64
-    rustup target add x86_64-pc-windows-gnu
-
-Add the following lines to `~/.cargo/config`:
-
-    [target.x86_64-pc-windows-gnu]
-    linker = "x86_64-w64-mingw32-gcc"
-    ar = "x86_64-w64-mingw32-gcc-ar"
-
-Then build:
-
-    cargo build --release --target=x86_64-pc-windows-gnu
-
-It will generate `target/x86_64-pc-windows-gnu/release/gnirehtet.exe`.
-
-
-### Android Studio
-
-To import the project in _Android Studio_: File → Import…
-
-From there, you can develop on the Android application and the Java relay
-server. You can also execute any _gradle_ tasks, and run the tests with visual
-results.
-
-
-## Overview
-
-The client registers itself as a [VPN], in order to intercept the whole device
-network traffic.
-
-It exchanges raw [IPv4 packets] as `byte[]` with the device:
- - it receives packets from the Android applications or system;
- - it must forge response packets.
-
-The client (executed on the Android device) just maintains a TCP connection to
-the relay server, and sends the raw packets to it.
-
-This TCP connection is established over _adb_, after we started a reverse
-port redirection:
-
-    adb reverse localabstract:gnirehtet tcp:31416
-
-This means that every connection initiated to `localhost:31416` from the device
-will be redirected to the port `31416` on the computer, on which the relay
-server is listening.
-
-The relay server does all the hard work. It receives the IP packets from every
-connected client and opens [standard sockets][berkeley] (which, of course, don't
-require _root_) accordingly, then relays data in both directions. This requires
-to translate packets between level 3 (on the device side) and level 5 (on the
-network side) in the [OSI model].
-
-In a sense, the relay server behaves like a [NAT] (more precisely a
-[port-restricted cone NAT][portNAT]), in that it opens connections on behalf of
-private peers. However, it differs from a standard NAT in the way it
-communicates with the clients (the private peers), by using a very specific
-(though simple) protocol, over a TCP connection.
-
-[VPN]: https://developer.android.com/reference/android/net/VpnService.html
-[IPv4 packets]: https://en.wikipedia.org/wiki/IPv4#Packet_structure
-[OSI model]: https://en.wikipedia.org/wiki/OSI_model
-[berkeley]: https://en.wikipedia.org/wiki/Berkeley_sockets
-[NAT]: https://en.wikipedia.org/wiki/Network_address_translation
-[portNAT]: https://en.wikipedia.org/wiki/Network_address_translation#Methods_of_translation
-
-
-## Client
-
-The client is an _Android_ project located in [`app/`](app/).
-
-The [`VpnService`] is implemented by [`GnirehtetService`].
-
-We control the application through intents to [`GnirehtetActivity`].
-
-Some configuration options may be passed as extra parameters, converted to a
-[`VpnConfiguration`] instance. Currently, the user can configure the DNS servers
-to use.
-
-The very first time, Android requests to the user the permission to enable the
-VPN. In that case, the API requires to call
-[`startActivityForResult`], so we need an [`Activity`]: this is the purpose
-of [`AuthorizationActivity`].
-
-[`RelayTunnel`] manages one connection to the relay server.
-[`PersistentRelayTunnel`] manages [`RelayTunnel`] instances to handle
-reconnections, so that we can stop and start the relay while the client keeps
-running.
-
-To send response packets to the system, we must write one packet at a time to
-the VPN interface. Since we receive packets from the relay server over a TCP
-connection, we have to split writes at packet boundaries: this is the purpose
-of [`IPPacketOutputStream`].
-
-[`VpnService`]: https://developer.android.com/reference/android/net/VpnService.html
-[`GnirehtetService`]: app/src/main/java/com/genymobile/gnirehtet/GnirehtetService.java
-[`GnirehtetActivity`]: app/src/main/java/com/genymobile/gnirehtet/GnirehtetActivity.java
-[`VpnConfiguration`]: app/src/main/java/com/genymobile/gnirehtet/VpnConfiguration.java
-[`startActivityForResult`]: https://developer.android.com/reference/android/app/Activity.html#startActivityForResult%28android.content.Intent,%20int%29
-[`Activity`]: https://developer.android.com/reference/android/app/Activity.html
-[`AuthorizationActivity`]: app/src/main/java/com/genymobile/gnirehtet/AuthorizationActivity.java
-[`RelayTunnel`]: app/src/main/java/com/genymobile/gnirehtet/RelayTunnel.java
-[`PersistentRelayTunnel`]: app/src/main/java/com/genymobile/gnirehtet/PersistentRelayTunnel.java
-[`IPPacketOutputStream`]: app/src/main/java/com/genymobile/gnirehtet/IPPacketOutputStream.java
-
-
-## Relay server
-
-The relay server comes in two flavors:
- - the **Java** version is a _Java 8_ project located in
-   [`relay-java/`](relay-java/);
- - the **Rust** version is a _Rust_ project located in
-   [`relay-rust/`](relay-rust/).
-
-It is implemented using [asynchronous I/O] (through [Java NIO] and [Rust mio]).
-As a consequence, it is essentially monothreaded, so there is no need for
-synchronization to handle packets.
-
-[asynchronous I/O]: https://en.wikipedia.org/wiki/Asynchronous_I/O
-[Java NIO]: https://en.wikipedia.org/wiki/New_I/O_%28Java%29
-[Rust mio]: https://docs.rs/mio/0.6.10/mio/
-
-
-### Selector
-
-There are different _socket channels_ registered to a unique _selector_:
- - one for the server socket, listening on port 31416;
- - one for each _client_, accepted by the server socket;
- - one for each _TCP connection_ to the network;
- - one for each _UDP connection_ to the network.
-
-Initially, only the server socket _channel_ is registered.
-
-In **Java**, the _channels_ ([`SelectableChannel`][nio/SelectableChannel]) are
-registered to the _selector_ ([`Selector`][nio/Selector]) defined in
-[`Relay`][java/Relay], with their [`SelectionHandler`][java/SelectionHandler] as
-[attachment][nio/attachment] (for better decoupling). A [`Client`][java/Client]
-is created for every accepted _client_.
-
-[nio/Selector]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/Selector.html
-[nio/SelectableChannel]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/SelectableChannel.html
-[java/Relay]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Relay.java
-[java/SelectionHandler]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/SelectionHandler.java
-[nio/attachment]: https://docs.oracle.com/javase/8/docs/api/java/nio/channels/SelectionKey.html#attachment--
-[java/Client]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Client.java
-
-In **Rust**, our own [`Selector`][rust/selector] class wraps the
-[`Poll`][mio/Poll] from _mio_ to expose an API accepting event handlers instead
-of low-level [tokens][mio/Token]. The _selector_ instance is created in
-[`Relay`][rust/relay]. The _channels_ are called _"handles"_ in _mio_; they are
-simply the socket instances themselves ([`TcpListener`][mio/TcpListener],
-[`TcpStream`][mio/TcpStream] and [`UdpSocket`][mio/UdpSocket]). A
-[`Client`][rust/client] is created for every accepted _client_.
-
-[mio/Poll]: https://docs.rs/mio/0.6.10/mio/struct.Poll.html
-[mio/Token]: https://docs.rs/mio/0.6.10/mio/struct.Token.html
-[mio/TcpListener]: https://docs.rs/mio/0.6.10/mio/net/struct.TcpListener.html
-[mio/TcpStream]: https://docs.rs/mio/0.6.10/mio/net/struct.TcpStream.html
-[mio/UdpSocket]: https://docs.rs/mio/0.6.10/mio/net/struct.UdpSocket.html
-[rust/selector]: relay-rust/src/relay/selector.rs
-[rust/relay]: relay-rust/src/relay/relay.rs
-[rust/client]: relay-rust/src/relay/client.rs
-
-![archi](assets/archi.png)
-
-### Client
-
-Each _client_ manages a TCP socket, used to transmit raw IP packets from and to
-the _Gnirehtet_ Android client. Thus, these IP packets are encapsulated into TCP
-(they are transmitted as the TCP payload).
-
-When a client connects, the relay server assigns an integer id to it, which it
-writes to the TCP socket. The client considers itself connected to the relay
-server only once it has received this number. This allows to detect any
-end-to-end connection issue immediately. For instance, a TCP _connect_ initiated
-by a client succeeds whenever a port redirection is enabled (typically through
-`adb reverse`), even if the relay server is not listening. In that case, the
-first _read_ will fail.
-
-
-### Packets
-
-A class representing an _IPv4 packet_
-([`IPv4Packet`][java/IPv4Packet] | [`Ipv4Packet`][rust/ipv4-packet]) provides a
-structured view to read and write packet data, which is physically stored in the
-buffers (the little squares on the schema). Since we handle one packet at a time
-with asynchronous I/O, there is no need to copy or synchronize access to the
-packets data: the packets just point to the buffer where they are stored.
-
-[java/IPv4Packet]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/IPv4Packet.java
-[rust/ipv4-packet]: relay-rust/src/relay/ipv4\_packet.rs
-
-Each packet contains an instance of _IPv4 headers_ and _transport headers_
-(which might be _TCP_ or _UDP_ headers).
-
-In **Java**, this is straightforward: [`IPv4Header`][java/IPv4Header],
-[`TCPHeader`][java/TCPHeader] and [`UDPHeader`][java/UDPHeader] just share a
-slice of the raw packet buffer.
-
-[java/IPv4Header]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/IPv4Header.java
-[java/TCPHeader]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/TCPHeader.java
-[java/UDPHeader]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/UDPHeader.java
-
-In **Rust**, the borrowing rules prevent to share a mutable reference.
-Therefore, _header data_ classes (`*HeaderData`) are used to store the fields,
-and lifetime-bound views (`*Header<'a>` and `*HeaderMut<'a>`) reference both
-the raw array and the _header data_:
-
- - [`ipv4_header`][rust/ipv4-header]:
-   - data: `Ipv4HeaderData`
-   - view: `Ipv4Header<'a>`
-   - mutable view: `Ipv4HeaderMut<'a>`
- - [`tcp_header`][rust/tcp-header]:
-   - data: `TcpHeaderData`
-   - view: `TcpHeader<'a>`
-   - mutable view: `TcpHeaderMut<'a>`
- - [`udp_header`][rust/udp-header]:
-   - data: `UdpHeaderData`
-   - view: `UdpHeader<'a>`
-   - mutable view: `UdpHeaderMut<'a>`
-
-In addition, we use [enums][rust-enums] for _transport headers_ to statically
-dispatch calls to _UDP_ and _TCP_ header classes:
-
- - [`transport_header`][rust/transport-header]:
-   - data: `TransportHeaderData`
-   - view: `TransportHeader<'a>`
-   - mutable view: `TransportHeaderMut<'a>`
-
-[rust/ipv4-header]: relay-rust/src/relay/ipv4\_header.rs
-[rust/tcp-header]: relay-rust/src/relay/tcp\_header.rs
-[rust/udp-header]: relay-rust/src/relay/udp\_header.rs
-[rust/transport-header]: relay-rust/src/relay/transport\_header.rs
-[rust-enums]: https://doc.rust-lang.org/book/first-edition/enums.html
-
-
-### Router
-
-Each _client_ holds a _router_
-([`Router`][java/Router] | [`Router`][rust/router]), responsible for sending the
-packets to the right _connection_, identified by these 5 properties available in
-the IP and transport headers:
-
- - protocol
- - source address
- - source port
- - destination address
- - destination port
-
-These identifiers are stored in a _connection id_
-([`ConnectionId`][java/ConnectionId] | [`ConnectionId`][rust/connection]),
-used as a key to find or create the associated _connection_.
-
-[java/Router]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Router.java
-[java/ConnectionId]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/ConnectionId.java
-[rust/Router]: relay-rust/src/relay/router.rs
-[rust/connection]: relay-rust/src/relay/connection.rs
-
-
-### Connections
-
-A _connection_ ([`Connection`][java/Connection] |
-[`Connection`][rust/connection]) is either a _TCP connection_
-([`TCPConnection`][java/TCPConnection] | [`TcpConnection`][rust/tcp-connection])
-or a _UDP connection_ ([`UDPConnection`][java/UDPConnection] |
-[`UdpConnection`][rust/udp-connection]) to the requested destination. It
-registers its own _channel_ to the _selector_.
-
-[java/Connection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Connection.java
-[java/TCPConnection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/TCPConnection.java
-[java/UDPConnection]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/UDPConnection.java
-[rust/connection]: relay-rust/src/relay/connection.rs
-[rust/tcp-connection]: relay-rust/src/relay/tcp\_connection.rs
-[rust/udp-connection]: relay-rust/src/relay/udp\_connection.rs
-
-The connection is responsible for converting data from level 3 to level 5 for
-device-to-network packets, and from level 5 to level 3 for network-to-device
-packets. For _UDP connections_, it consists essentially in removing or
-adding IP and transport headers. For _TCP connections_, however, it
-requires to respond to the client according to the TCP protocol ([RFC 793]),
-in such a way as to ensure a correct end-to-end communication.
-
-[RFC 793]: https://tools.ietf.org/html/rfc793
-
-A _packetizer_ ([`Packetizer`][java/Packetizer] |
-[`Packetizer`][rust/packetizer]) converts from level 5 to level 3 by appending
-correct IP and transport headers.
-
-[java/Packetizer]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/Packetizer.java
-[rust/packetizer]: relay-rust/src/relay/packetizer.rs
-
-
-#### UDP connection
-
-When the first packet for a specific UDP connection is received from the device,
-a new `UdpConnection` is created. It keeps a copy of the IP and UDP headers
-of this first packet, swapping the source and the destination, in order to use
-them as headers for all response packets.
-
-The relaying is simple for UDP: each packet received from one side must be sent
-to the other side, without any splitting or merging (datagram boundaries must be
-preserved for UDP).
-
-Since UDP is not a connected protocol, a UDP connection is never "closed".
-Therefore, the _selector_ wakes up once per minute (using a timeout) to clean
-expired (in practice, unused for more than 2 minutes) UDP connections.
-
-
-#### TCP connection
-
-`TcpConnection` also keeps, as a reference, a copy of the IP and TCP headers
-of the first packet received.
-
-However, contrary to UDP, TCP must provide reliable delivery. In particular,
-lost packets have to be retransmitted. Nonetheless, we can take advantage of the
-two TCP we are proxifying, so that we can provide reliability by delegating the
-retransmission mechanism to them. In fact, it is sufficient to guarantee that
-**we cannot lose packets from network to device**.
-
-Indeed, any packet written to a TCP channel is safe, since it will be managed by
-the TCP implementation from the system. Losing a raw IP packet received from the
-device is also safe: the device TCP implementation will follow the TCP protocol
-to retransmit it. Therefore, **dropping packets from device to network does not
-break the connection**.
-
-On the other hand, once we retrieved a packet from a TCP channel from the
-network, we are responsible for it. Would it be dropped, there would be no way
-to recover the connection.
-
-As far as I know, there are only two possible causes of packet loss for which we
-are responsible:
-
- 1. When **our buffers are full**, we won't resize them indefinitely, so we have to
-drop packets. Typically, this may happen if the data from the network is
-received at a higher rate than that they can be sent to the device.
-
- 2. When **a raw packet is considered invalid** by the device, it is rejected.
-This may happen for example if the checksum is invalid or if the TCP sequence
-number is [out-of-the-window][flow control].
-
-[flow control]: https://en.wikipedia.org/wiki/Transmission_Control_Protocol#Flow_control
-
-Therefore, by [contraposition], if we guarantee that we never retrieve a packet
-that we won't be able to store, and that we provide a valid checksum and respect
-the client TCP window, then **we won't lose any packet without implementing any
-retransmission mechanism**.
-
-[contraposition]: https://en.wikipedia.org/wiki/Contraposition
-
-To prevent retrieving a packet while our buffers are full, we indicate that we
-are not interested in reading ([`interestOps`][nio/interestOps] |
-[`interest`][mio/reregister]) the TCP channel when some pending data remain to
-be written to the client buffer. Once some space becomes available, the client
-then _pulls_ the available packets from the `TcpConnection`s, which are _packet
-sources_ ([`PacketSource`][java/PacketSource] |
-[`PacketSource`][rust/packet-source]).
-
-[nio/interestOps]: https://developer.android.com/reference/java/nio/channels/SelectionKey.html#interestOps%28int%29
-[mio/reregister]: https://docs.rs/mio/0.6.10/mio/struct.Poll.html#method.reregister
-[java/PacketSource]: relay-java/src/main/java/com/genymobile/gnirehtet/relay/PacketSource.java
-[rust/packet-source]: relay-rust/src/relay/packet\_source.rs
-
-
-## Hack
-
-For more details, go read the code!
-
-If you find a bug, or have an awesome idea to implement, please discuss and
-contribute ;-)
+The upstream `v2.5.1` tag is the build and protocol baseline. To reproduce
+the baseline as a dependency, use this entry. It exposes the original blocking
+`relay(port)` API.
+
+```toml
+[dependencies]
+relaylib = { package = "gnirehtet", git = "ssh://git@github.com/Genymobile/gnirehtet.git", tag = "v2.5.1" }
+```
+
+## Embed in Android USB Tray
+
+The Tray can store a `RelayHandle` in `ReverseSession` in
+`src/network/reverse.rs`. `start_relay` returns only after the relay has bound
+and registered its listener. Use `local_addr().port()` to build the
+`tcp:PORT` target for `adb reverse --no-rebind`. This works with a fixed
+port or an OS-assigned port (`RelayConfig::new(0)`). The Tray's ADB mapping
+and APK control calls establish the VPN session.
+
+```rust
+use relaylib::{start_relay, IpMode, RelayConfig, RelayHandle};
+use std::io;
+
+fn start_session_relay(
+    port: u16,
+    apk_supports_dual_stack: bool,
+    host_has_ipv6_tcp_and_udp: bool,
+) -> io::Result<RelayHandle> {
+    let ipv4 = RelayConfig::new(port);
+    if apk_supports_dual_stack && host_has_ipv6_tcp_and_udp {
+        match start_relay(ipv4.with_ip_mode(IpMode::DualStack)) {
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                eprintln!("Local IPv6 sockets unavailable, using IPv4: {err}");
+            }
+            result => return result,
+        }
+    }
+    start_relay(ipv4)
+}
+
+fn collect_relay_exit(relay: &mut Option<RelayHandle>) -> Option<io::Result<()>> {
+    if relay.as_ref()?.is_finished() {
+        relay.take().map(RelayHandle::wait)
+    } else {
+        None
+    }
+}
+
+fn stop_session_relay(relay: RelayHandle) -> io::Result<()> {
+    relay.request_stop()?;
+    relay.wait()
+}
+```
+
+`start_relay` returns startup failures such as `AddrInUse`. Use
+`collect_relay_exit` from the Tray's existing relay status check to collect
+the worker's result and apply the session's recovery policy. Fatal event-loop
+errors surface in `wait()`. Individual flow failures are handled within the
+relay. The host owns logging and signals. `stop_handle()` gives the host a
+cloneable stop request for use from another thread. Dropping the session's
+handle requests shutdown asynchronously. Call `wait()` after requesting
+shutdown when the next session needs to reuse the listener's port.
+
+### Enable IPv6 for a Tray session
+
+Use `IpMode::DualStack` only after the following are true.
+
+1. The exact signed APK installed on this device supports IPv6 tunnel framing
+   and an explicit dual-stack session mode. The current Tray APK routes and
+   forwards IPv4.
+2. The computer has usable IPv6 egress. Check an IPv6 TCP application exchange
+   and a UDP request and response with suitable external endpoints on the
+   network in use. The relay's local socket check covers the host's socket
+   API on loopback.
+3. `start_relay` succeeds in dual-stack mode. It checks local IPv6 TCP and UDP
+   socket support and returns `Unsupported` if that check fails. Use the
+   returned `RelayHandle::ip_mode()` to choose the matching APK session mode
+   before the VPN installs its routes.
+
+The APK needs an IPv6 TUN address (for example `fd00::2/128`), a route for the
+IPv6 traffic it should capture (`::/0` for a full tunnel), and DNS servers
+reachable over the enabled routes. Its uplink must pass both IP versions.
+Its downlink must split both versions into complete IP packets before writing
+to TUN. ADB reverse uses the relay's IPv4 loopback TCP listener. The four-byte
+handshake confirms tunnel connectivity. The Tray selects IP mode through its
+session controls.
+
+If the APK or egress check fails, or local IPv6 sockets are unavailable, use
+the IPv4 relay and start the APK with IPv4-only VPN settings. Report other
+startup failures to the user through the Tray's session status. For an active
+dual-stack session that loses IPv6 egress, stop the tunnel and relay, wait for
+the relay, and create a matching IPv4-only session. Recreating the VPN removes
+the IPv6 route that the APK installed.
+
+## Tunnel protocol
+
+Android's VPN service passes raw IP packets to and from the TUN interface.
+The upstream client connects to the local abstract socket `gnirehtet`,
+which ADB maps to the relay's TCP listener on the computer. For example,
+for a relay listening on port 31416:
+
+```sh
+adb reverse localabstract:gnirehtet tcp:31416
+```
+
+The relay writes an unsigned 32-bit big-endian client ID immediately after
+accepting a connection. The Android client consumes these four bytes before
+it treats the tunnel as connected. The ID is a per-listener counter.
+
+Each end then sends raw IP packets over the TCP stream. The high nibble of
+the first byte selects the version. IPv4 uses the total-length field. IPv6
+uses the payload-length field plus its 40-byte fixed header. A TCP read can
+return multiple packets or just part of one. IPv4 mode consumes complete IPv6
+frames and drops them, so subsequent IPv4 frames retain their boundaries.
+The [Rust relay client](relay-rust/src/relay/client.rs) handles both families.
+The optional [upstream Android framer](app/src/main/java/com/genymobile/gnirehtet/IPPacketOutputStream.java)
+handles IPv4.
+
+## Relay data path
+
+The [relay](relay-rust/src/relay/relay.rs) runs a single event loop backed
+by a [socket poller](relay-rust/src/relay/selector.rs). A router belongs
+to each tunnel client. It identifies flows by transport protocol and source
+and destination addresses and ports. For each flow, the relay opens an
+ordinary host socket and uses the [packetizer](relay-rust/src/relay/packetizer.rs)
+to build packets for the Android device.
+
+UDP preserves datagram boundaries and idle UDP flows expire. The relay
+implements the device-side TCP exchange and relies on the operating
+system for TCP on the external socket. For network-to-device TCP data it
+applies backpressure when the tunnel buffer is full or the device's TCP
+window closes.
+
+Dual-stack mode forwards basic unicast IPv6 TCP and UDP through the host's
+IPv6 sockets. It validates incoming IPv6 TCP and UDP checksums and fills the
+checksum on replies using the IPv6 pseudo-header. IPv6 UDP requires a nonzero
+checksum field, so a computed zero on a reply is sent as `0xffff`. IPv6
+extension headers (including atomic fragments), ICMPv6, and jumbograms are
+unsupported. The relay drops traffic to unspecified, multicast, link-local,
+and IPv4-mapped IPv6 destinations. Fragmented IPv4 packets are also dropped.
+IP reassembly and ICMPv6 Packet Too Big signaling are outside this scope.
+The IPv6 design follows the mixed-family tunnel framing and host socket
+forwarding described by Jelson Rodrigues in
+[Genymobile PR #609](https://github.com/Genymobile/gnirehtet/pull/609).
+
+The ordinary packet size limit is 65,535 bytes for IPv4 and 65,575 bytes
+for IPv6, including the IP header. At those limits UDP can carry 65,507
+bytes with a minimal IPv4 header or 65,527 bytes with the fixed IPv6 header.
+TCP replies fit within the Android TUN MTU of 16,384 bytes. The tunnel can
+frame UDP packets larger than that MTU, so large UDP datagrams also need
+device-level verification.
+
+The Cargo suite exercises loopback sockets and synthetic Android packets. A
+device run is still required to verify VPN authorization, ADB reverse across
+disconnect and reconnect, matching APK mode, external IPv6 TCP and UDP or
+DNS, and recreation of the VPN in IPv4-only mode on a network with no IPv6
+egress.
