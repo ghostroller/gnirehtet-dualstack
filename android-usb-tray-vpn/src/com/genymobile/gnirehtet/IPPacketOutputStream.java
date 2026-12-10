@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  *
- * Android USB Tray changes: report invalid IPv4 frames and require a valid header length.
+ * Android USB Tray changes: validate IPv4 framing and optionally reassemble IPv6 packets.
  */
 
 package com.genymobile.gnirehtet;
@@ -28,14 +28,17 @@ import java.nio.ByteBuffer;
 @SuppressWarnings("checkstyle:MagicNumber")
 public class IPPacketOutputStream extends OutputStream {
 
-    private static final int MAX_IP_PACKET_LENGTH = 1 << 16; // packet length is stored on 16 bits
+    private static final int IPV6_HEADER_LENGTH = 40;
+    private static final int MAX_IP_PACKET_LENGTH = IPV6_HEADER_LENGTH + 0xffff;
 
     private final OutputStream target;
+    private final boolean ipv6;
     // must always accept 1 full packet + any partial packet
     private final ByteBuffer buffer = ByteBuffer.allocate(2 * MAX_IP_PACKET_LENGTH);
 
-    public IPPacketOutputStream(OutputStream target) {
+    public IPPacketOutputStream(OutputStream target, boolean ipv6) {
         this.target = target;
+        this.ipv6 = ipv6;
     }
 
     @Override
@@ -87,21 +90,36 @@ public class IPPacketOutputStream extends OutputStream {
             // no packet at all
             return false;
         }
-        if (version != 4) {
+        int position = buffer.position();
+        int packetLength;
+        if (version == 4) {
+            packetLength = readPacketLength(buffer);
+            if (packetLength == -1) {
+                return false;
+            }
+            int headerLength = (buffer.get(position) & 0x0f) * 4;
+            if (headerLength < 20 || headerLength > packetLength) {
+                throw new IOException("Invalid IPv4 header or packet length");
+            }
+        } else if (ipv6 && version == 6) {
+            if (buffer.remaining() < IPV6_HEADER_LENGTH) {
+                return false;
+            }
+            int payloadLength = Binary.unsigned(buffer.getShort(position + 4));
+            if (payloadLength == 0 && buffer.get(position + 6) == 0) {
+                // A Hop-by-Hop Jumbo Payload option makes the packet length ambiguous here.
+                throw new IOException("IPv6 jumbograms are unsupported");
+            }
+            packetLength = IPV6_HEADER_LENGTH + payloadLength;
+        } else {
             throw new IOException("Unsupported packet received, IP version is " + version);
         }
-        int packetLength = readPacketLength(buffer);
-        if (packetLength == -1 || packetLength > buffer.remaining()) {
-            // no packet
+        if (packetLength > buffer.remaining()) {
             return false;
         }
-        int headerLength = (buffer.get(buffer.position()) & 0x0f) * 4;
-        if (headerLength < 20 || headerLength > packetLength) {
-            throw new IOException("Invalid IPv4 header or packet length");
-        }
 
-        target.write(buffer.array(), buffer.arrayOffset() + buffer.position(), packetLength);
-        buffer.position(buffer.position() + packetLength);
+        target.write(buffer.array(), buffer.arrayOffset() + position, packetLength);
+        buffer.position(position + packetLength);
         return true;
     }
 

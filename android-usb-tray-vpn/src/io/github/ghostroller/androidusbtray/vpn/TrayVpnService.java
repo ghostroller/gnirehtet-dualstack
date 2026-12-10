@@ -48,14 +48,18 @@ public final class TrayVpnService extends VpnService {
         everConnected = false;
         try {
             startForeground(NOTIFICATION, notification("Connecting to the computer"));
-            tun = new Builder().setSession("Android USB Tray").setBlocking(false)
+            Builder builder = new Builder().setSession("Android USB Tray").setBlocking(false)
                     .setMtu(0x4000).addAddress(VPN_ADDRESS, 32)
-                    .addRoute("0.0.0.0", 0).addDnsServer("8.8.8.8").establish();
+                    .addRoute("0.0.0.0", 0).addDnsServer("8.8.8.8");
+            if (session.ipv6) {
+                builder.addAddress("fd00::2", 128).addRoute("::", 0);
+            }
+            tun = builder.establish();
             if (tun == null) {
                 session.stop("failed");
                 return START_NOT_STICKY;
             }
-            relay = new RelayConnection(tun.getFileDescriptor(), token,
+            relay = new RelayConnection(tun.getFileDescriptor(), token, session.ipv6,
                     connected -> main.post(() -> onTunnelState(session, connected)));
             relay.start();
             main.postDelayed(() -> {

@@ -15,13 +15,15 @@ public final class ControlReceiver extends BroadcastReceiver {
 
     static final class Session {
         final String token;
+        final boolean ipv6;
         String state = "prepared";
         boolean closeOnLoss;
         TrayVpnService vpn;
 
-        Session(String token, boolean closeOnLoss) {
+        Session(String token, boolean closeOnLoss, boolean ipv6) {
             this.token = token;
             this.closeOnLoss = closeOnLoss;
+            this.ipv6 = ipv6;
         }
 
         void stop(String terminalState) {
@@ -47,6 +49,10 @@ public final class ControlReceiver extends BroadcastReceiver {
             acknowledge(token, "protocol1", false);
             return;
         }
+        if ("capabilities".equals(operation) && "0".equals(token)) {
+            acknowledge(token, "ipv6", false);
+            return;
+        }
         if (operation == null || token == null || !token.matches("[0-9a-f]{56}")) {
             return;
         }
@@ -55,7 +61,7 @@ public final class ControlReceiver extends BroadcastReceiver {
             if (current != null) {
                 current.stop("stopped");
             }
-            current = new Session(token, close);
+            current = new Session(token, close, intent.getBooleanExtra("ipv6", false));
         }
         Session session = session(token);
         if (session == null) {
@@ -64,6 +70,10 @@ public final class ControlReceiver extends BroadcastReceiver {
         }
         switch (operation) {
             case "prepare":
+                String preparedState = session.ipv6 && "prepared".equals(session.state)
+                        ? "prepared_ipv6" : session.state;
+                acknowledge(token, preparedState, session.closeOnLoss);
+                break;
             case "status":
                 acknowledge(token, session.state, session.closeOnLoss);
                 break;

@@ -28,14 +28,16 @@ final class RelayConnection {
 
     private final FileDescriptor tun;
     private final String socketName;
+    private final boolean ipv6;
     private final StateChange stateChange;
     private final AtomicReference<LocalSocket> socket = new AtomicReference<>();
     private final Thread worker;
     private volatile boolean stopped;
 
-    RelayConnection(FileDescriptor tun, String token, StateChange stateChange) {
+    RelayConnection(FileDescriptor tun, String token, boolean ipv6, StateChange stateChange) {
         this.tun = tun;
         socketName = "android_usb_tray_" + token;
+        this.ipv6 = ipv6;
         this.stateChange = stateChange;
         worker = new Thread(this::run, "android-usb-tray-relay");
     }
@@ -115,7 +117,8 @@ final class RelayConnection {
                     if (length == 0) {
                         break;
                     }
-                    if ((packet[0] & 0xf0) == 0x40) {
+                    int version = (packet[0] & 0xf0) >> 4;
+                    if (version == 4 || (ipv6 && version == 6)) {
                         output.write(packet, 0, length);
                     }
                 } catch (ErrnoException failure) {
@@ -157,7 +160,7 @@ final class RelayConnection {
                 }
                 throw new IOException("VPN tunnel was closed");
             }
-        });
+        }, ipv6);
         byte[] data = new byte[PACKET_MAX];
         while (isCurrent(current)) {
             int count = input.read(data);

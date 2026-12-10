@@ -4,7 +4,8 @@ param(
     [string] $BuildTools = '35.0.0',
     [string] $JavaHome = $env:JAVA_HOME,
     [string] $SigningKeystore,
-    [string] $SigningAlias
+    [string] $SigningAlias,
+    [switch] $Test
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +79,12 @@ try {
     Copy-Item -LiteralPath $androidJar -Destination $compileJar
 
     Invoke-BuildTool $javac (@('--release', '8', '-encoding', 'UTF-8', '-cp', $compileJar, '-d', $classes) + $sources)
+    if ($Test) {
+        $testClasses = (New-Item -ItemType Directory -Path (Join-Path $stage 'test-classes')).FullName
+        $testSource = Join-Path $PSScriptRoot 'tests/IPPacketOutputStreamTest.java'
+        Invoke-BuildTool $javac @('--release', '8', '-cp', $classes, '-d', $testClasses, $testSource)
+        Invoke-BuildTool $java @('-cp', "$classes;$testClasses", 'IPPacketOutputStreamTest')
+    }
     Invoke-BuildTool $jar @('--create', '--file', $archive, '-C', $classes, '.')
     Invoke-BuildTool $java @('-cp', (Join-Path $tools 'lib/d8.jar'), 'com.android.tools.r8.D8', '--lib', $androidJar, '--min-api', '21', '--output', $dex, $archive)
     Invoke-BuildTool (Join-Path $tools 'aapt2.exe') @('link', '-I', $androidJar, '--manifest', (Join-Path $PSScriptRoot 'AndroidManifest.xml'), '-o', $unsigned)
