@@ -39,3 +39,9 @@ Use the same signing key for distributed upgrades and increment `versionCode` fo
 - After a successful handshake, losing the tunnel either closes the VPN or leaves it running for reconnection, depending on the current session policy.
 
 The packet framing code in `src/com/genymobile/gnirehtet/` comes from [gnirehtet v2.5.1](https://github.com/Genymobile/gnirehtet/tree/v2.5.1/app/src/main/java/com/genymobile/gnirehtet) and is licensed under [Apache License 2.0](LICENSE-gnirehtet). Each APK contains a copy at `assets/licenses/gnirehtet.txt`.
+
+## USB screen power
+
+Version 0.1.1 adds a screen guard for devices running Android 10 or higher that expose panel brightness controls to the ADB shell. The guard requires one connected physical USB port, one physical display and an interactive device. It blanks the panel while leaving the logical display active for mirroring.
+
+The guard restores panel brightness on unplug, a desktop stop request or lease expiry while Android is interactive. Physical unplug refreshes the idle timer, preserving the current interface and lock state. If Android has already gone to sleep, the normal Android wake transition takes over. The screen guard can run independently of the VPN.
